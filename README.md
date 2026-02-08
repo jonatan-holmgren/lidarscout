@@ -60,6 +60,31 @@ Example:
 IPES.exe -d "E:\CA13_SAN_SIM" -m "./ipes_cnn.pt" -mrgb "./ipes_cnn_rgb.pt" -s 640
 ````
 
+### Animation Rendering
+
+LidarScout can render camera animations to PNG sequences for creating videos.
+
+Quick example:
+```bash
+./IPES --directory /path/to/data \
+       --render-animation \
+       --animation-path animation.txt \
+       --fps 30 \
+       --output-dir ./frames \
+       --width 1920 --height 1080
+
+# Or render without heightmaps
+./IPES --directory /path/to/data \
+       --render-animation \
+       --animation-path animation.txt \
+       --disable-heightmaps
+```
+
+Then convert to video:
+```bash
+ffmpeg -framerate 30 -i ./frames/lidarscout_frame_%05d.png -c:v libx264 -pix_fmt yuv420p output.mp4
+```
+
 Visual Studio IPES Project Settings:
 Debugging->Working Directory: $(OutputPath)
 Debugging->Command Arguments: -d E:\CA13_SAN_SIM

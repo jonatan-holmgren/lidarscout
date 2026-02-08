@@ -43,6 +43,9 @@
 
 #include "HeightmapGenerator.h"
 
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "stb_image_write.h"
+
 namespace dbg{
 	#include "math.cuh"
 };
@@ -2019,6 +2022,157 @@ std::jthread spawnHeightmapGeneratorThread(atomic_bool& isClosing) {
 	});
 }
 
+void captureFrame(shared_ptr<GLRenderer>& renderer, int frameNumber, const string& outputDir) {
+	int width = renderer->width;
+	int height = renderer->height;
+
+	vector<uint8_t> pixels(width * height * 4);
+
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, renderer->view.framebuffer->handle);
+	glFinish();
+	glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+	
+	// Flip vertically (OpenGL has origin at bottom-left, images have origin at top-left)
+	vector<uint8_t> flipped(width * height * 4);
+	for (int y = 0; y < height; y++) {
+		memcpy(&flipped[y * width * 4], 
+		       &pixels[(height - 1 - y) * width * 4], 
+		       width * 4);
+	}
+	
+	string filename = std::format("{}/lidarscout_frame_{:05d}.png", outputDir, frameNumber);
+	
+	int result = stbi_write_png(filename.c_str(), width, height, 4, flipped.data(), width * 4);
+	
+	if (result == 0) {
+		spdlog::error("Failed to write frame {}", filename);
+	} else {
+		spdlog::info("Wrote frame {}", filename);
+	}
+}
+
+void waitForDataToLoad(shared_ptr<GLRenderer>& renderer, bool checkHeightmaps = true) {
+	int maxWaitIterations = 100; // ~10 seconds
+	int stableIterations = 0;
+	int requiredStableIterations = 3; // Require stable state to confirm load completion
+	
+	for (int i = 0; i < maxWaitIterations; i++) {
+		bool allLoaded = true;
+
+		{
+			lock_guard<mutex> lock(mtx_loadChunk);
+			if (!tasks_loadChunk.empty()) {
+				allLoaded = false;
+				stableIterations = 0;
+			}
+		}
+
+		if (checkHeightmaps) {
+			lock_guard<mutex> lock(mtx_heightmaps);
+			if (!heightmapsToGenerate.empty()) {
+				allLoaded = false;
+				stableIterations = 0;
+			}
+		}
+
+		if (allLoaded) {
+			stableIterations++;
+			if (stableIterations >= requiredStableIterations) {
+				spdlog::debug("  LOD data fully loaded after {} iterations", i + 1);
+				break;
+			}
+		}
+
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	}
+}
+
+vector<CameraPaths::KeyFrame> parseKeyframes(const string& animationData) {
+	vector<string> lines = split(animationData, '\n');
+	vector<CameraPaths::KeyFrame> keyframes;
+	
+	for(int i = 1; i < lines.size(); i++){
+		string line = lines[i];
+		std::regex spaces(R"(\s+)");
+		
+		line = std::regex_replace(line, spaces, " ");
+		vector<string> tokens = split(line, ' ');
+		
+		if(tokens.size() < 7) continue;
+		
+		float time = stof(tokens[0]);
+		float yaw = stof(tokens[1]);
+		float pitch = stof(tokens[2]);
+		float radius = stof(tokens[3]);
+		glm::dvec3 target = {
+			stof(tokens[4]),
+			stof(tokens[5]),
+			stof(tokens[6]),
+		};
+		
+		keyframes.push_back({
+			.time   = time,
+			.yaw    = yaw,
+			.pitch  = pitch,
+			.radius = radius,
+			.target = target,
+		});
+	}
+	
+	return keyframes;
+}
+
+void updateCameraForTime(shared_ptr<GLRenderer>& renderer, 
+    double currentTime, 
+    const vector<CameraPaths::KeyFrame>& keyframes) {
+	if (keyframes.size() < 2) {
+		spdlog::error("Need at least 2 keyframes for animation");
+		return;
+	}
+	
+	auto smoothstep = [](float u) {
+		return u * u * (3.0f - 2.0f * u);
+	};
+	
+	size_t segmentIndex = 0;
+	for (size_t i = 0; i < keyframes.size() - 1; i++) {
+		if (currentTime >= keyframes[i].time && currentTime <= keyframes[i + 1].time) {
+			segmentIndex = i;
+			break;
+		}
+	}
+	
+	if (currentTime <= keyframes[0].time) {
+		renderer->controls->yaw    = keyframes[0].yaw;
+		renderer->controls->pitch  = keyframes[0].pitch;
+		renderer->controls->radius = keyframes[0].radius;
+		renderer->controls->target = keyframes[0].target;
+		return;
+	} else if (currentTime >= keyframes[keyframes.size() - 1].time) {
+		auto& last = keyframes[keyframes.size() - 1];
+		renderer->controls->yaw    = last.yaw;
+		renderer->controls->pitch  = last.pitch;
+		renderer->controls->radius = last.radius;
+		renderer->controls->target = last.target;
+		return;
+	}
+	
+	CameraPaths::KeyFrame a = keyframes[segmentIndex];
+	CameraPaths::KeyFrame b = keyframes[segmentIndex + 1];
+	
+	float segmentDuration = b.time - a.time;
+	float u = std::clamp((float)((currentTime - a.time) / segmentDuration), 0.0f, 1.0f);
+	
+	float w = smoothstep(u);
+	float w_a = 1.0f - w;
+	float w_b = w;
+	
+	renderer->controls->yaw    = w_a * a.yaw    + w_b * b.yaw;
+	renderer->controls->pitch  = w_a * a.pitch  + w_b * b.pitch;
+	renderer->controls->radius = w_a * a.radius + w_b * b.radius;
+	renderer->controls->target = double(w_a) * a.target + double(w_b) * b.target;
+}
+
 #include "./gui/gui.h"
 
 // fill dict like in cli.py:
@@ -2036,6 +2190,36 @@ int main(int argc, char* argv[]) {
 	program.add_argument("-mrgb", "--model_rgb").help("the path to the IPES RGB model file.").default_value("./ipes_cnn_rgb.pt");
 
 	program.add_argument("-s", "--hmsize").help("the side length of a height map.").default_value(640u);
+
+	program.add_argument("--render-animation")
+			.help("render animation to image sequence (headless mode)")
+			.default_value(false)
+			.implicit_value(true);
+	
+	program.add_argument("--animation-path")
+			.help("path to animation file for rendering")
+			.default_value(string(""));
+	
+	program.add_argument("--fps")
+			.help("frames per second for animation rendering")
+			.default_value(30.0);
+	
+	program.add_argument("--output-dir")
+			.help("output directory for rendered frames")
+			.default_value(string("./frames"));
+	
+	program.add_argument("--width")
+			.help("render width for animation export")
+			.default_value(1920u);
+	
+	program.add_argument("--height")
+			.help("render height for animation export")
+			.default_value(1080u);
+	
+	program.add_argument("--disable-heightmaps")
+			.help("disable heightmap rendering for animation export")
+			.default_value(false)
+			.implicit_value(true);
 
 	try {
 		program.parse_args(argc, argv);
@@ -2473,7 +2657,105 @@ int main(int argc, char* argv[]) {
 		++frameCounter;
 	};
 
-	renderer->loop(update, render);
+	bool renderAnimation = program.get<bool>("--render-animation");
+	
+	if (renderAnimation) {
+		spdlog::info("=== Animation Rendering Mode ===");
+		
+		string animationPath = program.get<string>("--animation-path");
+		double fps = program.get<double>("--fps");
+		string framesOutputDir = program.get<string>("--output-dir");
+		uint32_t renderWidth = program.get<uint32_t>("--width");
+		uint32_t renderHeight = program.get<uint32_t>("--height");
+		
+		if (animationPath.empty()) {
+			spdlog::error("--animation-path is required when using --render-animation");
+			return 1;
+		}
+		
+		if (!fs::exists(animationPath)) {
+			spdlog::error("Animation file does not exist: {}", animationPath);
+			return 1;
+		}
+		
+		fs::create_directories(framesOutputDir);
+		
+		string animationData = readFile(animationPath);
+		vector<CameraPaths::KeyFrame> keyframes = parseKeyframes(animationData);
+		
+		if (keyframes.size() < 2) {
+			spdlog::error("Animation must have at least 2 keyframes");
+			return 1;
+		}
+		
+		spdlog::info("Loaded {} keyframes from {}", keyframes.size(), animationPath);
+
+		float startTime = keyframes[0].time;
+		float endTime = keyframes[keyframes.size() - 1].time;
+		float duration = endTime - startTime;
+		int totalFrames = int(duration * fps);
+		float timeStep = 1.0f / float(fps);
+
+		spdlog::info("Animation duration: {:.2f}s, FPS: {}, Total frames: {}", duration, fps, totalFrames);
+		spdlog::info("Output directory: {}", framesOutputDir);
+		spdlog::info("Resolution: {}x{}", renderWidth, renderHeight);
+
+		settings.highQualityPoints = true;
+		spdlog::info("High quality point rendering: ENABLED");
+
+		bool disableHeightmaps = program.get<bool>("--disable-heightmaps");
+		if (disableHeightmaps) {
+			settings.disableHighResTiles = true;
+			spdlog::info("Heightmap rendering: DISABLED");
+		} else {
+			spdlog::info("Heightmap rendering: ENABLED");
+		}
+
+		renderer->width = renderWidth;
+		renderer->height = renderHeight;
+		renderer->view.framebuffer->setSize(renderWidth, renderHeight);
+
+		spdlog::info("Waiting for initial data load...");
+		std::this_thread::sleep_for(std::chrono::seconds(2));
+		
+		for (int frame = 0; frame < totalFrames; frame++) {
+			float currentTime = startTime + (frame * timeStep);
+			
+			spdlog::info("Rendering frame {}/{} (t={:.3f}s)", frame + 1, totalFrames, currentTime);
+			
+			updateCameraForTime(renderer, currentTime, keyframes);
+			
+			renderer->camera->fovy = settings.fovy;
+			renderer->camera->update();
+
+			waitForDataToLoad(renderer, !disableHeightmaps);
+
+			if (patchesNeedUpdate) {
+				lock_guard<mutex> heightmapsLock(mtx_heightmaps);
+				patchesNeedUpdate = false;
+				cuMemcpyHtoD(cptr_patches, patches.data(), patches.size() * sizeof(Patch));
+			}
+
+			if (lasTilesNeedUpdate) {
+				lock_guard<mutex> heightmapsLock(mtx_heightmaps);
+				lasTilesNeedUpdate = false;
+				cuMemcpyHtoD(cptr_tiles, tiles.data(), tiles.size() * sizeof(Tile));
+			}
+
+			glBindFramebuffer(GL_FRAMEBUFFER, renderer->view.framebuffer->handle);
+			renderCUDA(renderer);
+
+			captureFrame(renderer, frame, framesOutputDir);
+		}
+		
+		spdlog::info("=== Animation rendering complete! ===");
+		spdlog::info("Frames saved to: {}", framesOutputDir);
+		spdlog::info("To create video, run:");
+		spdlog::info("  ffmpeg -framerate {} -i {}/lidarscout_frame_%05d.png -c:v libx264 -pix_fmt yuv420p output.mp4", fps, framesOutputDir);
+		
+	} else {
+		renderer->loop(update, render);
+	}
 
 	isClosing = true;
 	for (auto& t : loaderThreads) {
